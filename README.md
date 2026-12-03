@@ -28,7 +28,7 @@ An end-to-end Deep Learning application that analyzes e-commerce product reviews
 - `synopsis/`: The approved project synopsis.
 
 ## ⚙️ How to Run Locally
-1. Download the trained model `roberta_final_model.pth` from [INSERT YOUR GOOGLE DRIVE LINK HERE] and place it in the root folder.
+1. Download the trained model `roberta_final_model.pth` from [https://drive.google.com/drive/folders/1ZDgSVZqkv3IggdBvDSwIY3P6LnZsR3rj] and place it in the root folder.
 2. Install dependencies: `pip install -r requirements.txt`
 3. Run the dashboard: `streamlit run app.py`
 
