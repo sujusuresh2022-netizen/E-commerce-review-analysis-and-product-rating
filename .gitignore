@@ -17,3 +17,11 @@ content/
 
 # OS
 .DS_Store
+*.pth
+*.zip
+data/*.csv
+!data/test_reviews.csv
+!data/sample_reviews.csv
+__pycache__/
+.ipynb_checkpoints/
+kaggle.json
