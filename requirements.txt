@@ -8,3 +8,6 @@ wordcloud
 torch
 transformers
 streamlit
+lime
+plotly
+tqdm
