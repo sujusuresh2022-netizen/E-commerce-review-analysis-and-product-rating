@@ -1,6 +1,7 @@
 import html
 import re
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -8,288 +9,546 @@ import torch
 import torch.nn as nn
 from transformers import AutoModel, AutoTokenizer
 
-
-# ============================================================
-# PAGE CONFIGURATION
-# ============================================================
 st.set_page_config(
-    page_title="Review Analyzer Pro",
+    page_title="ReviewIQ • Multi-Task Review Analyzer",
     page_icon="🛍️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
+# ---------------------------------------------------------------------------
+# Constants & Palette
+# ---------------------------------------------------------------------------
+LABELS = ["Negative", "Neutral", "Positive"]
+COLORS = {"Negative": "#f43f7d", "Neutral": "#f59e0b", "Positive": "#4f8cff"}
+COLOR_SOFT = {
+    "Negative": "rgba(244, 63, 125, 0.16)",
+    "Neutral": "rgba(245, 158, 11, 0.16)",
+    "Positive": "rgba(79, 140, 255, 0.16)",
+}
+STARS = ["1 ★", "2 ★", "3 ★", "4 ★", "5 ★"]
+STAR_COLORS = ["#f43f7d", "#fb7185", "#f59e0b", "#60a5fa", "#4f8cff"]
 
-# ============================================================
-# CUSTOM THEME
-# ============================================================
+# Reported evaluation metrics (Configuration B, 3 seeds)
+EVAL_METRICS = {
+    "macro_f1": 0.6945,
+    "rating_mae": 0.5267,
+    "neutral_f1": 0.3992,
+}
+
+SAMPLES = [
+    "Excellent quality, I love it.",
+    "The screen cracked in a week. Terrible.",
+    "It is okay for the price, nothing special.",
+    "Delivery was fast and the camera is great.",
+    "Battery is poor and charging is slow.",
+    "Good value and works well.",
+]
+
+ASPECT_KEYWORDS = {
+    "Battery": ("🔋", ["battery", "charge", "charging"]),
+    "Screen": ("🖥️", ["screen", "display"]),
+    "Camera": ("📷", ["camera", "photo", "photos"]),
+    "Delivery": ("📦", ["delivery", "arrived", "package", "shipping"]),
+    "Quality": ("✨", ["quality", "material", "build"]),
+    "Price": ("💰", ["price", "cost", "expensive", "cheap", "value"]),
+}
+
+POS_WORDS = {
+    "amazing", "perfect", "great", "good", "love", "excellent",
+    "superb", "fast", "happy", "wonderful", "best", "value", "well",
+}
+NEG_WORDS = {
+    "terrible", "broke", "bad", "cracked", "worst", "poor",
+    "dies", "late", "slow", "broken", "disappointed",
+}
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ---------------------------------------------------------------------------
+# Global Styling
+# ---------------------------------------------------------------------------
 st.markdown(
     """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
-    :root {
-        --bg: #0b1120;
-        --panel: #121d31;
-        --panel-soft: #17243a;
-        --border: rgba(148, 163, 184, .16);
-        --text: #edf4ff;
-        --muted: #91a2ba;
-        --cyan: #38bdf8;
-        --violet: #8b7cff;
-        --green: #34d399;
-        --red: #fb7185;
-        --amber: #fbbf24;
-    }
+:root {
+  --bg-main: #0f1326;
+  --bg-panel: #171c36;
+  --bg-elevated: #1e2445;
+  --border: #2a315a;
+  --text-main: #eef0fb;
+  --text-muted: #939bc2;
+  --accent: #6c72ff;
+  --accent-2: #4f8cff;
+}
 
-    html, body, [class*="css"] {
-        font-family: 'DM Sans', sans-serif;
-    }
+html, body, [class*="css"] {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
 
-    .stApp {
-        background:
-            radial-gradient(ellipse at 12% 0%, rgba(56,189,248,.09), transparent 32%),
-            radial-gradient(ellipse at 90% 8%, rgba(139,124,255,.08), transparent 30%),
-            var(--bg);
-        color: var(--text);
-    }
+.stApp {
+  background: radial-gradient(circle at 12% 0%, #1a2147 0%, var(--bg-main) 46%);
+  color: var(--text-main);
+}
 
-    [data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #111c30 0%, #0e1728 100%);
-        border-right: 1px solid var(--border);
-    }
+[data-testid="stHeader"] { background: transparent; }
 
-    [data-testid="stSidebar"] > div:first-child { padding-top: 1.4rem; }
+.block-container {
+  max-width: 1360px;
+  padding-top: 2.2rem;
+  padding-bottom: 3rem;
+}
 
-    .brand {
-        font-family: 'Space Grotesk', sans-serif;
-        font-size: 1.08rem;
-        font-weight: 700;
-        letter-spacing: -.3px;
-        color: #f4f8ff;
-        text-align: center;
-        margin: .3rem 0 .2rem 0;
-    }
+/* Sidebar */
+[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, #12162d 0%, #0d1022 100%);
+  border-right: 1px solid var(--border);
+}
+[data-testid="stSidebar"] [role="radiogroup"] { gap: 4px; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: all 0.16s ease;
+  font-weight: 500;
+  color: #c5cbe8;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:hover {
+  background: rgba(108, 114, 255, 0.10);
+  border-color: rgba(108, 114, 255, 0.25);
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+  background: linear-gradient(90deg, rgba(108,114,255,0.28), rgba(79,140,255,0.12));
+  border-color: rgba(108, 114, 255, 0.55);
+  color: #ffffff;
+  font-weight: 600;
+}
 
-    .brand-sub {
-        color: var(--muted);
-        text-align: center;
-        font-size: .75rem;
-        margin-bottom: 1.6rem;
-    }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 18px;
+}
+.brand-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #6c72ff, #4f8cff);
+  color: #fff;
+  font-weight: 800;
+  font-size: 1.05rem;
+  box-shadow: 0 8px 20px rgba(108, 114, 255, 0.35);
+}
+.brand-title {
+  font-size: 1.35rem;
+  font-weight: 800;
+  color: #fff;
+  line-height: 1.1;
+}
+.brand-sub {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.side-section-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #7c84ad;
+  margin: 18px 0 8px 4px;
+}
+.side-card {
+  background: rgba(30, 36, 69, 0.65);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-top: 8px;
+}
+.side-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.82rem;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(42, 49, 90, 0.6);
+}
+.side-kv:last-child { border-bottom: none; }
+.side-kv span { color: var(--text-muted); }
+.side-kv b { color: #eef0fb; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; }
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 8px #34d399;
+  margin-right: 6px;
+}
 
-    .eyebrow {
-        color: var(--cyan);
-        text-transform: uppercase;
-        letter-spacing: 1.7px;
-        font-size: .72rem;
-        font-weight: 700;
-        margin-bottom: .45rem;
-    }
+/* Page header */
+.page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+.page-head h1 {
+  margin: 0;
+  font-size: 1.9rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #fff;
+}
+.page-head p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 0.94rem;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(108, 114, 255, 0.14);
+  border: 1px solid rgba(108, 114, 255, 0.35);
+  color: #cfd3ff;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
 
-    .hero-title {
-        font-family: 'Space Grotesk', sans-serif;
-        font-size: clamp(1.8rem, 3vw, 2.65rem);
-        line-height: 1.12;
-        font-weight: 700;
-        letter-spacing: -1.2px;
-        margin: 0;
-        color: #f8fbff;
-    }
+/* KPI Cards */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 16px;
+  margin-bottom: 18px;
+}
+.card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--g1);
+  border-radius: 14px;
+  padding: 18px 20px;
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.16s ease, border-color 0.16s ease;
+}
+.card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(108, 114, 255, 0.55);
+}
+.card::after {
+  content: "";
+  position: absolute;
+  right: -24px;
+  top: -24px;
+  width: 90px;
+  height: 90px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--g2), transparent 70%);
+  opacity: 0.25;
+}
+.card-label {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.card-val {
+  display: block;
+  font-size: 2.05rem;
+  font-weight: 800;
+  color: #fff;
+  margin: 6px 0 4px;
+  letter-spacing: -0.02em;
+}
+.card-sub {
+  font-size: 0.8rem;
+  color: #aeb6da;
+}
 
-    .hero-title span {
-        background: linear-gradient(90deg, #38bdf8, #9b8cff);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-    }
+/* Panels */
+[class*="st-key-panel"] {
+  background: rgba(23, 28, 54, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px 20px;
+}
 
-    .hero-subtitle {
-        color: var(--muted);
-        font-size: .98rem;
-        margin-top: .65rem;
-        margin-bottom: 1.5rem;
-    }
+/* Empty state */
+.empty-hero {
+  background: linear-gradient(135deg, rgba(108,114,255,0.12), rgba(79,140,255,0.05));
+  border: 1px dashed rgba(108, 114, 255, 0.45);
+  border-radius: 16px;
+  padding: 28px 26px;
+  margin-bottom: 18px;
+}
+.empty-hero h3 { margin: 0 0 6px; color: #fff; font-weight: 700; }
+.empty-hero p { margin: 0; color: var(--text-muted); font-size: 0.94rem; }
 
-    .section-heading {
-        font-family: 'Space Grotesk', sans-serif;
-        font-weight: 600;
-        font-size: 1.12rem;
-        color: #edf4ff;
-        margin: .35rem 0 .8rem 0;
-    }
+/* Recent activity */
+.item {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(42, 49, 90, 0.7);
+}
+.item:last-child { border-bottom: none; }
+.dot {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.86rem;
+}
+.item-title {
+  color: #eef0fb;
+  font-size: 0.88rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.item small {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  margin-top: 2px;
+}
 
-    .panel {
-        background: linear-gradient(145deg, rgba(23,36,58,.96), rgba(18,29,49,.96));
-        border: 1px solid var(--border);
-        border-radius: 16px;
-        padding: 1.1rem 1.2rem;
-        box-shadow: 0 12px 30px rgba(0,0,0,.12);
-    }
+/* Verdict hero */
+.verdict {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  border: 1px solid var(--c);
+  border-left: 6px solid var(--c);
+  background: linear-gradient(135deg, var(--soft), rgba(23,28,54,0.95) 60%);
+  border-radius: 14px;
+  padding: 22px 24px;
+  margin: 14px 0 18px;
+}
+.verdict-label {
+  font-size: 2.1rem;
+  font-weight: 800;
+  color: var(--c);
+  line-height: 1.1;
+}
+.verdict-meta {
+  color: #c7cde8;
+  font-size: 0.88rem;
+  margin-top: 6px;
+}
+.stars {
+  font-size: 2rem;
+  color: #fbbf24;
+  letter-spacing: 2px;
+  line-height: 1;
+}
+.stars i { color: #363d63; font-style: normal; }
+.expected-score {
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  margin-top: 6px;
+  text-align: right;
+}
 
-    .kpi-label {
-        color: #9aabc2;
-        font-size: .78rem;
-        font-weight: 600;
-        margin-bottom: .45rem;
-    }
+/* Probability bars */
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0;
+  font-size: 0.88rem;
+}
+.row span:first-child { width: 72px; color: #dbe0f5; font-weight: 500; }
+.row span:last-child {
+  width: 52px;
+  text-align: right;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.82rem;
+  color: #cfd5f0;
+}
+.track {
+  flex: 1;
+  height: 10px;
+  background: #232a4f;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
 
-    .kpi-value {
-        font-family: 'Space Grotesk', sans-serif;
-        color: #f7fbff;
-        font-size: 1.8rem;
-        font-weight: 700;
-        line-height: 1.15;
-    }
+/* Keyword highlight quote */
+.quote {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+  line-height: 1.95;
+  font-size: 0.96rem;
+}
+mark.pos {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+mark.neg {
+  background: rgba(244, 63, 125, 0.22);
+  color: #fda4af;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.legend-row {
+  display: flex;
+  gap: 14px;
+  margin-bottom: 10px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
 
-    .kpi-note {
-        color: #8fa2bb;
-        font-size: .74rem;
-        margin-top: .4rem;
-    }
+/* Aspect cards */
+.aspect-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+.aspect-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.aspect-card strong {
+  display: inline-block;
+  color: #eef0fb;
+  font-size: 0.86rem;
+  margin-bottom: 4px;
+}
+.aspect-card p {
+  margin: 0;
+  color: #b7bfdf;
+  font-size: 0.83rem;
+  line-height: 1.45;
+}
 
-    .result-card {
-        border: 1px solid var(--border);
-        border-radius: 16px;
-        padding: 1.15rem 1.25rem;
-        min-height: 125px;
-        background: linear-gradient(145deg, #17263d, #121e32);
-    }
+/* Architecture diagram */
+.arch-wrap {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 24px 20px;
+  margin-bottom: 18px;
+}
+.arch-flow {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.arch-node {
+  width: 100%;
+  max-width: 620px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 16px;
+  text-align: center;
+}
+.arch-node.backbone {
+  border-color: rgba(108, 114, 255, 0.7);
+  background: linear-gradient(135deg, rgba(108,114,255,0.22), rgba(79,140,255,0.10));
+}
+.arch-node b {
+  display: block;
+  color: #fff;
+  font-size: 0.96rem;
+}
+.arch-node small {
+  color: #b8c0e0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.76rem;
+}
+.arch-arrow {
+  color: #6c72ff;
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.arch-branches {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 16px;
+  width: 100%;
+  max-width: 760px;
+  margin-top: 2px;
+}
+.arch-branch {
+  background: rgba(23, 28, 54, 0.9);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--bc);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.arch-step {
+  width: 100%;
+  background: var(--bg-elevated);
+  border: 1px solid rgba(42,49,90,0.9);
+  border-radius: 9px;
+  padding: 9px 12px;
+  text-align: center;
+}
+.arch-step b { display: block; color: #eef0fb; font-size: 0.88rem; }
+.arch-step small { color: var(--text-muted); font-family: 'JetBrains Mono', monospace; font-size: 0.74rem; }
 
-    .result-label {
-        color: #a7b7cc;
-        font-size: .8rem;
-        font-weight: 600;
-        margin-bottom: .55rem;
-    }
-
-    .result-value {
-        font-family: 'Space Grotesk', sans-serif;
-        font-size: 1.75rem;
-        font-weight: 700;
-        color: #f8fbff;
-    }
-
-    .result-note {
-        color: #9aabc2;
-        font-size: .78rem;
-        margin-top: .35rem;
-    }
-
-    .aspect-card {
-        background: #17263d;
-        border: 1px solid var(--border);
-        border-left: 3px solid var(--violet);
-        border-radius: 12px;
-        padding: .85rem 1rem;
-        margin-bottom: .65rem;
-    }
-
-    .aspect-name {
-        color: #eaf1fc;
-        font-weight: 700;
-        font-size: .9rem;
-        margin-bottom: .3rem;
-    }
-
-    .aspect-quote {
-        color: #9aabc2;
-        font-size: .83rem;
-        font-style: italic;
-    }
-
-    .explain-box {
-        background: #17263d;
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 1rem 1.1rem;
-        line-height: 2.05;
-        color: #e5edf9;
-        min-height: 100px;
-    }
-
-    .positive-highlight {
-        background: rgba(16,185,129,.16);
-        color: #6ee7b7;
-        border: 1px solid rgba(16,185,129,.5);
-        border-radius: 5px;
-        padding: 2px 5px;
-        font-weight: 700;
-    }
-
-    .negative-highlight {
-        background: rgba(251,113,133,.14);
-        color: #fda4af;
-        border: 1px solid rgba(251,113,133,.5);
-        border-radius: 5px;
-        padding: 2px 5px;
-        font-weight: 700;
-    }
-
-    div[data-testid="stMetric"] {
-        background: #17263d;
-        border: 1px solid var(--border);
-        border-radius: 13px;
-        padding: 12px 15px;
-    }
-
-    .stTextArea textarea, [data-testid="stFileUploader"] section {
-        background: #121f34 !important;
-        color: #edf4ff !important;
-        border: 1px solid #34445e !important;
-        border-radius: 12px !important;
-    }
-
-    .stTextArea textarea:focus {
-        border-color: var(--cyan) !important;
-        box-shadow: 0 0 0 1px var(--cyan) !important;
-    }
-
-    .stButton > button, .stDownloadButton > button {
-        border-radius: 10px;
-        border: 1px solid rgba(56,189,248,.35);
-        font-weight: 700;
-        min-height: 2.7rem;
-        transition: all .2s ease;
-    }
-
-    .stButton > button[kind="primary"] {
-        background: linear-gradient(90deg, #0891b2, #4f7cf7);
-        color: white;
-        border: none;
-    }
-
-    .stButton > button:hover, .stDownloadButton > button:hover {
-        border-color: #38bdf8;
-        transform: translateY(-1px);
-    }
-
-    div[data-testid="stTabs"] button {
-        font-weight: 600;
-    }
-
-    hr {
-        border-color: var(--border);
-    }
-
-    [data-testid="stDataFrame"] {
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        overflow: hidden;
-    }
-
-    .small-muted {
-        color: var(--muted);
-        font-size: .82rem;
-    }
-    </style>
-    """,
+/* Buttons & inputs */
+.stButton > button[kind="primary"] {
+  background: linear-gradient(135deg, #6c72ff, #4f8cff);
+  border: none;
+  border-radius: 10px;
+  font-weight: 600;
+  box-shadow: 0 6px 16px rgba(108, 114, 255, 0.3);
+}
+.stButton > button[kind="primary"]:hover {
+  filter: brightness(1.08);
+}
+</style>
+""",
     unsafe_allow_html=True,
 )
 
 
-# ============================================================
-# MODEL ARCHITECTURE — ORIGINAL PREDICTION LOGIC PRESERVED
-# ============================================================
+# ---------------------------------------------------------------------------
+# Model Definition & Loading
+# ---------------------------------------------------------------------------
 class AdvancedMultiTask(nn.Module):
     def __init__(self):
         super().__init__()
@@ -298,517 +557,707 @@ class AdvancedMultiTask(nn.Module):
         self.rating_head = nn.Linear(self.roberta.config.hidden_size, 5)
 
     def forward(self, input_ids, attention_mask):
-        outputs = self.roberta(input_ids=input_ids, attention_mask=attention_mask)
-        cls_output = outputs.last_hidden_state[:, 0, :]
-        token_embeddings = outputs.last_hidden_state
-        input_mask_expanded = attention_mask.unsqueeze(-1).expand(token_embeddings.size()).float()
-        sum_embeddings = torch.sum(token_embeddings * input_mask_expanded, 1)
-        sum_mask = torch.clamp(input_mask_expanded.sum(1), min=1e-9)
-        mean_output = sum_embeddings / sum_mask
-        return self.sentiment_head(cls_output), self.rating_head(mean_output)
+        tokens = self.roberta(
+            input_ids=input_ids, attention_mask=attention_mask
+        ).last_hidden_state
+        mask = attention_mask.unsqueeze(-1).expand(tokens.size()).float()
+        mean = torch.sum(tokens * mask, 1) / torch.clamp(mask.sum(1), min=1e-9)
+        return self.sentiment_head(tokens[:, 0, :]), self.rating_head(mean)
 
 
 @st.cache_resource
 def load_model():
-    device = torch.device("cpu")
-    model = AdvancedMultiTask().to(device)
-    model.load_state_dict(torch.load("roberta_final_model.pth", map_location=device))
-    model.eval()
-    tokenizer = AutoTokenizer.from_pretrained("roberta-base")
-    return model, tokenizer, device
+    m = AdvancedMultiTask()
+    state = torch.load("roberta_final_model.pth", map_location="cpu")
+    m.load_state_dict(state)
+    m.to(DEVICE)
+    m.eval()
+    tok = AutoTokenizer.from_pretrained("roberta-base")
+    return m, tok
 
 
-# ============================================================
-# HELPERS
-# ============================================================
-def extract_aspects(review_text):
-    aspects_dict = {
-        "Battery": ["battery", "charge"],
-        "Screen": ["screen", "display"],
-        "Camera": ["camera", "photo"],
-        "Delivery": ["delivery", "arrived", "package"],
-        "Quality": ["quality", "material"],
-        "Price": ["price", "cost", "expensive", "cheap"],
-    }
+def predict(texts):
+    enc = tokenizer(
+        texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
+    )
+    enc = {k: v.to(DEVICE) for k, v in enc.items()}
+    with torch.no_grad():
+        s, r = model(enc["input_ids"], enc["attention_mask"])
+    return torch.softmax(s, 1).cpu().numpy(), torch.softmax(r, 1).cpu().numpy()
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def extract_aspects(text):
     found = {}
-    for sentence in re.split(r"(?<=[.!?])\s+", review_text):
-        for aspect, keywords in aspects_dict.items():
-            if any(keyword in sentence.lower() for keyword in keywords):
-                found[aspect] = sentence.strip()
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        low = sentence.lower()
+        for aspect, (icon, words) in ASPECT_KEYWORDS.items():
+            if any(w in low for w in words):
+                if aspect not in found:
+                    found[aspect] = (icon, [])
+                found[aspect][1].append(sentence.strip())
     return found
 
 
-def make_chart_layout(fig, height=310):
+def highlight(text):
+    out = []
+    for token in text.split():
+        word = re.sub(r"^\W+|\W+$", "", token).lower()
+        cls = "pos" if word in POS_WORDS else "neg" if word in NEG_WORDS else None
+        safe = html.escape(token)
+        out.append(f"<mark class='{cls}'>{safe}</mark>" if cls else safe)
+    return " ".join(out)
+
+
+def render_bars(names, probs, colors):
+    rows_html = "".join(
+        f"<div class='row'><span>{html.escape(str(n))}</span>"
+        f"<div class='track'><div class='fill' style='width:{p * 100:.1f}%;background:{c}'></div></div>"
+        f"<span>{p * 100:.1f}%</span></div>"
+        for n, p, c in zip(names, probs, colors)
+    )
+    st.markdown(rows_html, unsafe_allow_html=True)
+
+
+def render_page_header(title, subtitle, badge=None):
+    badge_html = f"<span class='pill'>{html.escape(badge)}</span>" if badge else ""
+    st.markdown(
+        f"<div class='page-head'><div><h1>{html.escape(title)}</h1>"
+        f"<p>{html.escape(subtitle)}</p></div>{badge_html}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def render_kpis(items):
+    cards = "".join(
+        f"<div class='card' style='--g1:{g1};--g2:{g2}'>"
+        f"<div class='card-label'>{html.escape(label)}</div>"
+        f"<span class='card-val'>{html.escape(str(val))}</span>"
+        f"<div class='card-sub'>{html.escape(sub)}</div></div>"
+        for label, val, sub, g1, g2 in items
+    )
+    st.markdown(f"<div class='cards'>{cards}</div>", unsafe_allow_html=True)
+
+
+def plot_fig(fig, height=300):
     fig.update_layout(
+        height=height,
+        margin=dict(l=8, r=8, t=20, b=8),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#dce7f6", family="DM Sans"),
-        height=height,
-        margin=dict(l=10, r=10, t=35, b=10),
-        hoverlabel=dict(bgcolor="#17263d", font_color="#f8fbff"),
+        font=dict(family="Inter, sans-serif", color="#b9c0e0", size=12),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        xaxis=dict(gridcolor="rgba(42,49,90,0.45)", zeroline=False),
+        yaxis=dict(gridcolor="rgba(42,49,90,0.45)", zeroline=False),
     )
-    fig.update_xaxes(showgrid=False, zeroline=False, linecolor="rgba(148,163,184,.18)")
-    fig.update_yaxes(gridcolor="rgba(148,163,184,.13)", zeroline=False)
-    return fig
+    st.plotly_chart(fig, use_container_width=True, theme=None, config={"displayModeBar": False})
 
 
-def render_kpi(label, value, note, icon):
-    st.markdown(
-        f"""
-        <div class="panel">
-            <div class="kpi-label">{icon}&nbsp; {label}</div>
-            <div class="kpi-value">{value}</div>
-            <div class="kpi-note">{note}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+def count_params(module):
+    return sum(p.numel() for p in module.parameters())
 
 
-def highlight_review(review_text):
-    positive_words = {
-        "amazing", "perfect", "great", "good", "love", "excellent",
-        "superb", "fast", "happy", "wonderful", "best",
-    }
-    negative_words = {
-        "terrible", "broke", "bad", "cracked", "worst", "poor",
-        "dies", "late", "slow", "broken", "disappointed",
-    }
-
-    highlighted = []
-    for token in review_text.split():
-        clean = re.sub(r"^[^\w]+|[^\w]+$", "", token).lower()
-        safe_token = html.escape(token)
-        if clean in positive_words:
-            highlighted.append(f"<span class='positive-highlight'>{safe_token}</span>")
-        elif clean in negative_words:
-            highlighted.append(f"<span class='negative-highlight'>{safe_token}</span>")
-        else:
-            highlighted.append(safe_token)
-    return " ".join(highlighted)
-
-
-def analyze_one(review_text, model, tokenizer, device):
-    encoded = tokenizer(
-        review_text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=256,
-    )
-    with torch.no_grad():
-        sentiment_logits, rating_logits = model(
-            encoded["input_ids"].to(device),
-            encoded["attention_mask"].to(device),
-        )
-        sentiment_probs = torch.softmax(sentiment_logits, dim=1)[0].cpu().numpy()
-        rating_probs = torch.softmax(rating_logits, dim=1)[0].cpu().numpy()
-
-    sentiment_index = int(sentiment_probs.argmax())
-    rating_index = int(rating_probs.argmax()) + 1
-    return sentiment_index, sentiment_probs, rating_index, rating_probs
+def analyze(texts, progress_bar=None):
+    if "history" not in st.session_state:
+        st.session_state["history"] = []
+    rows, all_s, all_r = [], [], []
+    total = len(texts)
+    for start in range(0, total, 16):
+        chunk = texts[start : start + 16]
+        s, r = predict(chunk)
+        all_s.append(s)
+        all_r.append(r)
+        for text, sp, rp in zip(chunk, s, r):
+            rows.append(
+                {
+                    "text": text,
+                    "sentiment": LABELS[int(sp.argmax())],
+                    "rating": int(rp.argmax()) + 1,
+                    "neg": float(sp[0]) * 100,
+                    "neu": float(sp[1]) * 100,
+                    "pos": float(sp[2]) * 100,
+                    "sent_conf": float(sp.max()) * 100,
+                    "rate_conf": float(rp.max()) * 100,
+                }
+            )
+        if progress_bar is not None:
+            progress_bar.progress(min((start + len(chunk)) / max(total, 1), 1.0))
+    st.session_state["history"].extend(rows)
+    return rows, np.vstack(all_s), np.vstack(all_r)
 
 
-# ============================================================
-# LOAD MODEL
-# ============================================================
+# ---------------------------------------------------------------------------
+# Load Model
+# ---------------------------------------------------------------------------
 try:
-    with st.spinner("Starting the AI engine..."):
-        model, tokenizer, device = load_model()
+    with st.spinner("Loading RoBERTa multi-task model..."):
+        model, tokenizer = load_model()
 except Exception as exc:
     st.error(
-        "The AI model could not be loaded. Check that "
-        "`roberta_final_model.pth` is in the same folder as `app.py`, "
-        "and that the model dependencies are installed."
+        "The model could not be loaded. Put `roberta_final_model.pth` in the folder you run the app from."
     )
-    with st.expander("Technical details"):
-        st.exception(exc)
+    st.exception(exc)
     st.stop()
 
+if "history" not in st.session_state:
+    st.session_state["history"] = []
+history = st.session_state["history"]
 
-# ============================================================
-# SIDEBAR
-# ============================================================
+cfg = model.roberta.config
+total_params = count_params(model)
+backbone_params = count_params(model.roberta)
+sent_head_params = count_params(model.sentiment_head)
+rate_head_params = count_params(model.rating_head)
+
+# ---------------------------------------------------------------------------
+# Sidebar Navigation + Live Model Snapshot
+# ---------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("<div style='text-align:center;font-size:2.5rem'>✦</div>", unsafe_allow_html=True)
-    st.markdown("<div class='brand'>REVIEW ANALYZER PRO</div>", unsafe_allow_html=True)
-    st.markdown("<div class='brand-sub'>E-Commerce Intelligence</div>", unsafe_allow_html=True)
-
-    st.markdown("#### System health")
-    st.success("AI Engine online")
-    st.caption("RoBERTa multi-task model")
-
-    st.markdown("---")
-    st.markdown("#### Model performance")
-    st.metric("Macro-F1 score", "0.7250")
-    st.metric("Rating MAE", "0.4998")
-
-    st.markdown("---")
-    st.markdown("#### Model architecture")
     st.markdown(
-        """
-        <div class="panel" style="padding:.9rem">
-            <div style="font-weight:700;color:#eaf1fc">RoBERTa</div>
-            <div class="small-muted">Shared text encoder</div>
-            <hr>
-            <div style="color:#67d5fa;font-size:.85rem">↳ Sentiment classification</div>
-            <div style="color:#b5a7ff;font-size:.85rem;margin-top:.4rem">↳ Star-rating prediction</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown("---")
-    st.caption("MCA Major Project · Review Analysis")
-
-
-# ============================================================
-# HEADER
-# ============================================================
-st.markdown("<div class='eyebrow'>AI-powered customer intelligence</div>", unsafe_allow_html=True)
-st.markdown(
-    "<h1 class='hero-title'>E-Commerce <span>Review Analyzer</span></h1>",
-    unsafe_allow_html=True,
-)
-st.markdown(
-    "<p class='hero-subtitle'>Understand customer opinions, predict product ratings, "
-    "and discover the aspects that shape customer experience.</p>",
-    unsafe_allow_html=True,
-)
-
-# Top-level overview cards
-k1, k2, k3, k4 = st.columns(4)
-with k1:
-    render_kpi("Sentiment classes", "03", "Negative · Neutral · Positive", "◉")
-with k2:
-    render_kpi("Rating scale", "1–5 ★", "Predicted customer rating", "★")
-with k3:
-    render_kpi("Macro-F1 score", "0.7250", "Model evaluation metric", "◎")
-with k4:
-    render_kpi("Rating MAE", "0.4998", "Mean absolute error", "⌁")
-
-st.write("")
-tab_single, tab_batch = st.tabs(["  ✦  SINGLE REVIEW  ", "  ▦  BATCH ANALYSIS  "])
-
-
-# ============================================================
-# SINGLE REVIEW ANALYSIS
-# ============================================================
-with tab_single:
-    left, right = st.columns([1.45, 1], gap="large")
-
-    with left:
-        st.markdown("<div class='section-heading'>Analyze a customer review</div>", unsafe_allow_html=True)
-        st.markdown(
-            "<p class='small-muted'>Paste a product review to predict its sentiment and rating.</p>",
-            unsafe_allow_html=True,
-        )
-        review_input = st.text_area(
-            "Customer review",
-            height=155,
-            placeholder="Example: The camera quality is excellent, but the battery drains quickly...",
-            label_visibility="collapsed",
-            key="single_review_input",
-        )
-        analyze_clicked = st.button(
-            "✦  Analyze review",
-            type="primary",
-            use_container_width=True,
-            key="analyze_single",
-        )
-
-    with right:
-        st.markdown("<div class='section-heading'>What you will get</div>", unsafe_allow_html=True)
-        st.markdown(
-            """
-            <div class="panel" style="min-height:190px">
-                <div style="font-weight:700;color:#eaf1fc;margin-bottom:.65rem">Review intelligence</div>
-                <div class="small-muted" style="line-height:2">
-                    ◉ &nbsp;Sentiment classification<br>
-                    ★ &nbsp;1–5 star rating prediction<br>
-                    ▤ &nbsp;Sentiment and rating probabilities<br>
-                    ⌕ &nbsp;Product aspect extraction<br>
-                    ✧ &nbsp;Important keyword highlighting
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    if analyze_clicked:
-        if not review_input.strip():
-            st.warning("Please enter a review before starting the analysis.")
-        else:
-            with st.spinner("Analyzing review with RoBERTa..."):
-                sentiment_index, sentiment_probs, predicted_rating, rating_probs = analyze_one(
-                    review_input.strip(), model, tokenizer, device
-                )
-
-            sentiment_names = ["Negative", "Neutral", "Positive"]
-            sentiment_colors = ["#fb7185", "#fbbf24", "#34d399"]
-            sentiment_name = sentiment_names[sentiment_index]
-            sentiment_color = sentiment_colors[sentiment_index]
-            sentiment_conf = float(sentiment_probs[sentiment_index]) * 100
-            rating_conf = float(rating_probs[predicted_rating - 1]) * 100
-
-            st.markdown("---")
-            st.markdown("<div class='section-heading'>Prediction results</div>", unsafe_allow_html=True)
-            result1, result2 = st.columns(2, gap="medium")
-
-            with result1:
-                st.markdown(
-                    f"""
-                    <div class="result-card">
-                        <div class="result-label">PREDICTED SENTIMENT</div>
-                        <div class="result-value" style="color:{sentiment_color}">{sentiment_name}</div>
-                        <div class="result-note">{sentiment_conf:.1f}% model confidence</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-            with result2:
-                st.markdown(
-                    f"""
-                    <div class="result-card">
-                        <div class="result-label">PREDICTED STAR RATING</div>
-                        <div class="result-value" style="color:#fbbf24">{predicted_rating} / 5 ★</div>
-                        <div class="result-note">{rating_conf:.1f}% model confidence</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-            st.write("")
-            chart1, chart2 = st.columns(2, gap="large")
-
-            with chart1:
-                st.markdown("<div class='section-heading'>Sentiment probability</div>", unsafe_allow_html=True)
-                fig_sent = go.Figure(
-                    go.Bar(
-                        x=sentiment_names,
-                        y=sentiment_probs * 100,
-                        marker_color=sentiment_colors,
-                        text=[f"{p * 100:.1f}%" for p in sentiment_probs],
-                        textposition="outside",
-                        cliponaxis=False,
-                    )
-                )
-                fig_sent.update_yaxes(title="Probability (%)", range=[0, 110])
-                st.plotly_chart(make_chart_layout(fig_sent), use_container_width=True)
-
-            with chart2:
-                st.markdown("<div class='section-heading'>Rating probability</div>", unsafe_allow_html=True)
-                fig_rating = go.Figure(
-                    go.Bar(
-                        x=["1 ★", "2 ★", "3 ★", "4 ★", "5 ★"],
-                        y=rating_probs * 100,
-                        marker_color="#38bdf8",
-                        text=[f"{p * 100:.1f}%" for p in rating_probs],
-                        textposition="outside",
-                        cliponaxis=False,
-                    )
-                )
-                fig_rating.update_yaxes(title="Probability (%)", range=[0, max(10, float(rating_probs.max() * 115))])
-                st.plotly_chart(make_chart_layout(fig_rating), use_container_width=True)
-
-            st.markdown("---")
-            st.markdown("<div class='section-heading'>Review insights</div>", unsafe_allow_html=True)
-            insight1, insight2 = st.columns(2, gap="large")
-
-            with insight1:
-                st.markdown("**Detected product aspects**")
-                detected_aspects = extract_aspects(review_input.strip())
-                if detected_aspects:
-                    for aspect, sentence in detected_aspects.items():
-                        safe_aspect = html.escape(aspect)
-                        safe_sentence = html.escape(sentence)
-                        st.markdown(
-                            f"""
-                            <div class="aspect-card">
-                                <div class="aspect-name">⌕ &nbsp;{safe_aspect}</div>
-                                <div class="aspect-quote">“{safe_sentence}”</div>
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
-                else:
-                    st.info("No supported product aspects were detected by the current keyword rules.")
-
-            with insight2:
-                st.markdown("**Important keyword highlights**")
-                st.markdown(
-                    "<p class='small-muted'>Illustrative positive/negative keyword highlighting. "
-                    "This is not a LIME feature-attribution explanation.</p>",
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    f"<div class='explain-box'>{highlight_review(review_input.strip())}</div>",
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    "<div class='small-muted' style='margin-top:.6rem'>"
-                    "<span class='positive-highlight'>Positive keyword</span> &nbsp; "
-                    "<span class='negative-highlight'>Negative keyword</span></div>",
-                    unsafe_allow_html=True,
-                )
-
-
-# ============================================================
-# BATCH ANALYSIS
-# ============================================================
-with tab_batch:
-    st.markdown("<div class='section-heading'>Bulk review processing</div>", unsafe_allow_html=True)
-    st.markdown(
-        "<p class='small-muted'>Upload a CSV file with a review column named "
-        "<code>text</code> or <code>Review</code>. The model will predict sentiment and rating for each row.</p>",
+        "<div class='brand'><div class='brand-badge'>R</div>"
+        "<div><div class='brand-title'>ReviewIQ</div>"
+        "<div class='brand-sub'>Multi-Task NLP</div></div></div>",
         unsafe_allow_html=True,
     )
 
-    uploaded_file = st.file_uploader(
-        "Choose a CSV file",
-        type=["csv"],
-        help="Your CSV must contain a column named text or Review.",
-        key="batch_csv",
+    st.markdown("<div class='side-section-label'>Workspace</div>", unsafe_allow_html=True)
+    page = st.radio(
+        "Navigation",
+        [
+            "📊 Dashboard",
+            "🔎 Analyze Review",
+            "📂 Batch Analysis",
+            "📈 Model Performance",
+            "🧠 Model Architecture",
+        ],
+        label_visibility="collapsed",
     )
 
-    if uploaded_file is not None:
-        try:
-            batch_df = pd.read_csv(uploaded_file)
-        except Exception as exc:
-            st.error(f"Could not read this CSV file: {exc}")
-            st.stop()
+    st.markdown("<div class='side-section-label'>Model Snapshot</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='side-card'>"
+        f"<div style='font-size:0.8rem;color:#cfd5f0;margin-bottom:6px;font-weight:600;'>"
+        f"<span class='status-dot'></span>RoBERTa-base Ready</div>"
+        f"<div class='side-kv'><span>Macro-F1</span><b>{EVAL_METRICS['macro_f1']:.4f}</b></div>"
+        f"<div class='side-kv'><span>Rating MAE</span><b>{EVAL_METRICS['rating_mae']:.4f}</b></div>"
+        f"<div class='side-kv'><span>Neutral F1</span><b>{EVAL_METRICS['neutral_f1']:.4f}</b></div>"
+        f"<div class='side-kv'><span>Parameters</span><b>{total_params / 1e6:.1f}M</b></div>"
+        f"<div class='side-kv'><span>Device</span><b>{str(DEVICE).upper()}</b></div>"
+        f"<div class='side-kv'><span>Session Reviews</span><b>{len(history):,}</b></div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
 
-        text_col = "text" if "text" in batch_df.columns else (
-            "Review" if "Review" in batch_df.columns else None
+    if history:
+        st.write("")
+        if st.button("🗑️ Clear session history", use_container_width=True):
+            st.session_state["history"] = []
+            st.session_state.pop("single", None)
+            st.session_state.pop("batch", None)
+            st.rerun()
+
+# ---------------------------------------------------------------------------
+# Page 1: Dashboard
+# ---------------------------------------------------------------------------
+if page == "📊 Dashboard":
+    render_page_header(
+        "E-commerce Review Analyzer Overview Dashboard",
+        "Real-time summary of sentiment polarity and predicted star ratings for this session.",
+        badge="Configuration B • 3 Seeds",
+    )
+
+    if not history:
+        st.markdown(
+            "<div class='empty-hero'><h3>No reviews analyzed yet</h3>"
+            "<p>Analyze a single review, upload a CSV batch, or load 6 sample reviews to preview the dashboard.</p></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("✨ Load sample reviews", type="primary"):
+            analyze(SAMPLES)
+            st.rerun()
+
+    df = pd.DataFrame(
+        history,
+        columns=["text", "sentiment", "rating", "neg", "neu", "pos", "sent_conf", "rate_conf"],
+    )
+    counts = df["sentiment"].value_counts()
+    n_total = len(df)
+    n_pos = int(counts.get("Positive", 0))
+    n_neg = int(counts.get("Negative", 0))
+    n_neu = int(counts.get("Neutral", 0))
+    avg_stars = f"{df['rating'].mean():.2f}" if n_total else "0.00"
+    pos_pct = f"{(n_pos / n_total * 100):.0f}% of total" if n_total else "Waiting for data"
+    neg_pct = f"{(n_neg / n_total * 100):.0f}% of total" if n_total else "Waiting for data"
+    avg_conf = f"Avg conf {df['sent_conf'].mean():.1f}%" if n_total else "No predictions"
+
+    render_kpis(
+        [
+            ("Reviews Analyzed", f"{n_total:,}", avg_conf, "#6c72ff", "#6c72ff"),
+            ("Positive", f"{n_pos:,}", pos_pct, "#4f8cff", "#4f8cff"),
+            ("Negative", f"{n_neg:,}", neg_pct, "#f43f7d", "#f43f7d"),
+            ("Neutral", f"{n_neu:,}", f"{(n_neu / n_total * 100):.0f}% of total" if n_total else "Waiting for data", "#f59e0b", "#f59e0b"),
+            ("Average Stars", f"{avg_stars} ★", "Mean predicted rating", "#34d399", "#34d399"),
+        ]
+    )
+
+    trend, activity, donut = st.columns([1.25, 1.05, 0.95])
+    with trend:
+        with st.container(border=True):
+            st.subheader("Sentiment Probability Trend")
+            if n_total:
+                recent = df.tail(30).reset_index(drop=True)
+                x_idx = list(range(1, len(recent) + 1))
+                fig = go.Figure()
+                for name, col, color, fill in [
+                    ("Positive %", "pos", COLORS["Positive"], "rgba(79,140,255,0.16)"),
+                    ("Neutral %", "neu", COLORS["Neutral"], "rgba(245,158,11,0.08)"),
+                    ("Negative %", "neg", COLORS["Negative"], "rgba(244,63,125,0.14)"),
+                ]:
+                    fig.add_scatter(
+                        x=x_idx,
+                        y=recent[col],
+                        name=name,
+                        mode="lines+markers",
+                        fill="tozeroy",
+                        fillcolor=fill,
+                        line=dict(shape="spline", smoothing=0.8, color=color, width=2.2),
+                        marker=dict(size=5),
+                        hovertemplate="%{y:.1f}%<extra>" + name + "</extra>",
+                    )
+                fig.update_yaxes(range=[0, 100], ticksuffix="%")
+                fig.update_xaxes(title_text="Recent Review #")
+                plot_fig(fig, height=320)
+            else:
+                st.caption("Trend lines will appear once reviews are analyzed.")
+
+    with activity:
+        with st.container(border=True):
+            st.subheader("Recent Activity")
+            if n_total:
+                for row in history[-6:][::-1]:
+                    short = row["text"][:54] + ("..." if len(row["text"]) > 54 else "")
+                    st.markdown(
+                        f"<div class='item'>"
+                        f"<div class='dot' style='background:{COLORS[row['sentiment']]}'>{row['rating']}★</div>"
+                        f"<div><div class='item-title'>{html.escape(short)}</div>"
+                        f"<small>{row['sentiment']} • {row['sent_conf']:.1f}% conf</small></div></div>",
+                        unsafe_allow_html=True,
+                    )
+            else:
+                st.caption("No recent predictions yet.")
+
+    with donut:
+        with st.container(border=True):
+            st.subheader("Sentiment Share")
+            if n_total:
+                fig = go.Figure(
+                    go.Pie(
+                        labels=LABELS,
+                        values=[n_neg, n_neu, n_pos],
+                        hole=0.72,
+                        sort=False,
+                        marker=dict(colors=[COLORS[x] for x in LABELS], line=dict(color="#171c36", width=2)),
+                        textinfo="percent",
+                        hovertemplate="%{label}: %{value} (%{percent})<extra></extra>",
+                    )
+                )
+                fig.update_layout(
+                    annotations=[
+                        dict(text=f"<b>{n_total}</b><br>Total", x=0.5, y=0.5, showarrow=False, font=dict(size=16, color="#eef0fb"))
+                    ]
+                )
+                plot_fig(fig, height=320)
+            else:
+                st.caption("Class proportions will appear here.")
+
+    if n_total:
+        dist_col, table_col = st.columns([0.85, 1.35])
+        with dist_col:
+            with st.container(border=True):
+                st.subheader("Star Rating Distribution")
+                star_counts = [int((df["rating"] == i).sum()) for i in range(1, 6)]
+                fig_bar = go.Figure(
+                    go.Bar(
+                        x=STARS,
+                        y=star_counts,
+                        marker=dict(color=STAR_COLORS, line=dict(width=0)),
+                        text=star_counts,
+                        textposition="outside",
+                        hovertemplate="%{x}: %{y} reviews<extra></extra>",
+                    )
+                )
+                fig_bar.update_yaxes(title_text="Count", dtick=1)
+                plot_fig(fig_bar, height=280)
+
+        with table_col:
+            with st.container(border=True):
+                st.subheader("Recent Review Log")
+                show_df = df[["text", "sentiment", "rating", "sent_conf"]].iloc[::-1].copy()
+                show_df.columns = ["Review", "Sentiment", "Stars", "Confidence (%)"]
+                st.dataframe(
+                    show_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=280,
+                    column_config={
+                        "Confidence (%)": st.column_config.ProgressColumn(
+                            "Confidence", min_value=0, max_value=100, format="%.1f%%"
+                        ),
+                        "Stars": st.column_config.NumberColumn("Stars", format="%d ★"),
+                    },
+                )
+
+# ---------------------------------------------------------------------------
+# Page 2: Analyze Review
+# ---------------------------------------------------------------------------
+elif page == "🔎 Analyze Review":
+    render_page_header(
+        "Analyze a Single Review",
+        "Inspect sentiment polarity, predicted star rating, probability distributions, and mentioned product aspects.",
+        badge="Max 256 Tokens",
+    )
+
+    def set_sample(sample):
+        st.session_state["review_input"] = sample
+
+    st.caption("Quick try:")
+    qcols = st.columns(3)
+    for col, sample_text in zip(qcols, SAMPLES[:3]):
+        col.button(sample_text, on_click=set_sample, args=(sample_text,), use_container_width=True)
+
+    text = st.text_area(
+        "Customer review",
+        key="review_input",
+        height=130,
+        placeholder="The camera takes amazing photos, but the battery dies in two hours.",
+    ).strip()
+
+    if st.button("🚀 Analyze review", type="primary"):
+        if text:
+            _, s, r = analyze([text])
+            st.session_state["single"] = (text, s[0], r[0])
+        else:
+            st.warning("Enter a customer review to analyze.")
+
+    if "single" in st.session_state:
+        shown, s, r = st.session_state["single"]
+        label = LABELS[int(s.argmax())]
+        rating = int(r.argmax()) + 1
+        expected_rating = float(np.sum(r * np.arange(1, 6)))
+
+        st.markdown(
+            f"<div class='verdict' style='--c:{COLORS[label]};--soft:{COLOR_SOFT[label]}'>"
+            f"<div><div style='font-size:0.78rem;text-transform:uppercase;letter-spacing:0.08em;color:#aeb6da;'>Predicted Sentiment</div>"
+            f"<div class='verdict-label'>{label}</div>"
+            f"<div class='verdict-meta'>Sentiment confidence <b>{s.max() * 100:.1f}%</b> • Rating confidence <b>{r.max() * 100:.1f}%</b></div></div>"
+            f"<div><div class='stars'>{'★' * rating}<i>{'★' * (5 - rating)}</i></div>"
+            f"<div class='expected-score'>Top prediction: <b>{rating}/5</b> • Expected score: <b>{expected_rating:.2f}/5</b></div></div></div>",
+            unsafe_allow_html=True,
         )
 
-        if text_col is None:
-            st.error("CSV column not found. Please include a column named `text` or `Review`.")
-        elif batch_df.empty:
-            st.warning("The uploaded CSV does not contain any rows.")
-        else:
-            st.markdown("#### Data preview")
-            st.caption(f"{len(batch_df):,} reviews found · Showing the first five rows")
-            st.dataframe(batch_df[[text_col]].head(5), use_container_width=True, hide_index=True)
+        left, right = st.columns(2)
+        with left:
+            with st.container(border=True):
+                st.subheader("Sentiment Probabilities")
+                render_bars(LABELS, s, [COLORS[x] for x in LABELS])
+                st.caption("Output of the [CLS] token → Linear(768, 3) → Softmax head.")
 
-            if st.button("▶  Process all reviews", type="primary", use_container_width=True):
-                review_texts = batch_df[text_col].fillna("").astype(str).tolist()
-                sentiments = []
-                ratings = []
-                batch_size = 16
-                progress = st.progress(0, text="Preparing reviews...")
-
-                with st.spinner(f"Analyzing {len(review_texts):,} reviews..."):
-                    for start in range(0, len(review_texts), batch_size):
-                        chunk = review_texts[start:start + batch_size]
-                        encoded = tokenizer(
-                            chunk,
-                            padding=True,
-                            truncation=True,
-                            max_length=256,
-                            return_tensors="pt",
-                        )
-                        with torch.no_grad():
-                            s_logits, r_logits = model(
-                                encoded["input_ids"].to(device),
-                                encoded["attention_mask"].to(device),
-                            )
-                            s_predictions = torch.argmax(s_logits, dim=1).cpu().tolist()
-                            r_predictions = (torch.argmax(r_logits, dim=1) + 1).cpu().tolist()
-
-                        sentiments.extend(
-                            ["Negative", "Neutral", "Positive"][prediction]
-                            for prediction in s_predictions
-                        )
-                        ratings.extend(r_predictions)
-                        completed = min(start + len(chunk), len(review_texts))
-                        progress.progress(
-                            completed / len(review_texts),
-                            text=f"Processed {completed:,} of {len(review_texts):,} reviews",
-                        )
-
-                result_df = batch_df.copy()
-                result_df["Predicted_Sentiment"] = sentiments
-                result_df["Predicted_Rating"] = ratings
-                st.session_state["batch_result_df"] = result_df
-                st.success(f"Batch analysis completed for {len(result_df):,} reviews.")
-
-    # Persist results across Streamlit reruns so download and charts remain visible.
-    if "batch_result_df" in st.session_state:
-        result_df = st.session_state["batch_result_df"]
-
-        st.markdown("---")
-        st.markdown("<div class='section-heading'>Batch analysis overview</div>", unsafe_allow_html=True)
-
-        total_reviews = len(result_df)
-        sentiment_counts = result_df["Predicted_Sentiment"].value_counts()
-        positive_count = int(sentiment_counts.get("Positive", 0))
-        neutral_count = int(sentiment_counts.get("Neutral", 0))
-        negative_count = int(sentiment_counts.get("Negative", 0))
-        average_rating = result_df["Predicted_Rating"].mean() if total_reviews else 0
-
-        b1, b2, b3, b4 = st.columns(4)
-        with b1:
-            render_kpi("Total reviews", f"{total_reviews:,}", "Rows processed", "▤")
-        with b2:
-            render_kpi("Positive reviews", f"{positive_count:,}", f"{positive_count / total_reviews * 100:.1f}% of total", "↗")
-        with b3:
-            render_kpi("Negative reviews", f"{negative_count:,}", f"{negative_count / total_reviews * 100:.1f}% of total", "↘")
-        with b4:
-            render_kpi("Average predicted rating", f"{average_rating:.2f} ★", "Out of five stars", "★")
+        with right:
+            with st.container(border=True):
+                st.subheader("Star Rating Probabilities")
+                render_bars(STARS, r, STAR_COLORS)
+                st.caption("Output of Masked Mean Pooling → Linear(768, 5) → Softmax head.")
 
         st.write("")
-        batch_chart1, batch_chart2 = st.columns(2, gap="large")
+        with st.container(border=True):
+            st.subheader("Lexicon Keyword Highlights")
+            st.markdown(
+                "<div class='legend-row'>"
+                "<span><mark class='pos'>Positive cue</mark></span>"
+                "<span><mark class='neg'>Negative cue</mark></span></div>"
+                f"<div class='quote'>{highlight(shown)}</div>",
+                unsafe_allow_html=True,
+            )
+            st.caption("Highlights are based on a fixed word list, not model attention or gradient attribution.")
 
-        with batch_chart1:
-            st.markdown("**Sentiment distribution**")
-            order = ["Positive", "Neutral", "Negative"]
-            values = [int(sentiment_counts.get(label, 0)) for label in order]
-            pie = go.Figure(
-                go.Pie(
-                    labels=order,
-                    values=values,
-                    hole=.62,
-                    marker=dict(colors=["#34d399", "#fbbf24", "#fb7185"]),
-                    textinfo="label+percent",
-                    textfont=dict(color="#edf4ff"),
+        aspects = extract_aspects(shown)
+        if aspects:
+            st.write("")
+            with st.container(border=True):
+                st.subheader("Detected Aspects")
+                cards_html = "".join(
+                    f"<div class='aspect-card'><strong>{icon} {html.escape(name)}</strong>"
+                    f"<p>{html.escape(' '.join(sents))}</p></div>"
+                    for name, (icon, sents) in aspects.items()
                 )
-            )
-            st.plotly_chart(make_chart_layout(pie, 340), use_container_width=True)
+                st.markdown(f"<div class='aspect-grid'>{cards_html}</div>", unsafe_allow_html=True)
 
-        with batch_chart2:
-            st.markdown("**Star rating distribution**")
-            rating_counts = result_df["Predicted_Rating"].value_counts().reindex(
-                [1, 2, 3, 4, 5], fill_value=0
-            )
-            rating_chart = go.Figure(
-                go.Bar(
-                    x=["1 ★", "2 ★", "3 ★", "4 ★", "5 ★"],
-                    y=rating_counts.values,
-                    marker_color="#38bdf8",
-                    text=rating_counts.values,
-                    textposition="outside",
-                    cliponaxis=False,
-                )
-            )
-            rating_chart.update_yaxes(title="Number of reviews", rangemode="tozero")
-            st.plotly_chart(make_chart_layout(rating_chart, 340), use_container_width=True)
+# ---------------------------------------------------------------------------
+# Page 3: Batch Analysis
+# ---------------------------------------------------------------------------
+elif page == "📂 Batch Analysis":
+    render_page_header(
+        "Batch CSV Analysis",
+        "Score hundreds or thousands of reviews at once, spot rating mismatches, and export enriched CSV results.",
+        badge="Batch Size 16",
+    )
 
-        st.markdown("---")
-        st.markdown("**Processed review results**")
-        filter_choice = st.selectbox(
-            "Filter by predicted sentiment",
-            ["All", "Positive", "Neutral", "Negative"],
-            key="batch_sentiment_filter",
+    with st.container(border=True):
+        file = st.file_uploader(
+            "Upload a CSV containing a `text` or `Review` column (optional `rating` column enables mismatch detection)",
+            type=["csv"],
         )
-        display_df = result_df if filter_choice == "All" else result_df[
-            result_df["Predicted_Sentiment"] == filter_choice
-        ]
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
+        if file is not None:
+            try:
+                up_df = pd.read_csv(file)
+            except Exception as exc:
+                st.error(f"Could not read this CSV file: {exc}")
+                st.stop()
 
-        csv_data = result_df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "⬇  Download complete results (CSV)",
-            data=csv_data,
-            file_name="review_analysis_results.csv",
-            mime="text/csv",
-            use_container_width=True,
+            col = next((c for c in ["text", "Review"] if c in up_df.columns), None)
+            if col is None or up_df.empty:
+                st.error("The CSV needs at least one row and a column named `text` or `Review`.")
+            else:
+                st.caption(f"Detected **{len(up_df):,}** rows using text column **`{col}`**.")
+                if st.button(f"⚡ Process {len(up_df):,} reviews", type="primary"):
+                    bar = st.progress(0.0)
+                    with st.spinner("Running multi-task inference..."):
+                        rows, _, _ = analyze(up_df[col].fillna("").astype(str).tolist(), progress_bar=bar)
+                    bar.empty()
+                    result = up_df.copy()
+                    result["Predicted_Sentiment"] = [x["sentiment"] for x in rows]
+                    result["Sentiment_Confidence"] = [round(x["sent_conf"], 1) for x in rows]
+                    result["Predicted_Rating"] = [x["rating"] for x in rows]
+                    if "rating" in result.columns:
+                        given = pd.to_numeric(result["rating"], errors="coerce")
+                        result["Mismatch"] = (result["Predicted_Rating"] - given).abs() >= 2
+                    st.session_state["batch"] = result
+
+    if "batch" in st.session_state:
+        result = st.session_state["batch"]
+        b_counts = result["Predicted_Sentiment"].value_counts()
+        mismatches = int(result["Mismatch"].sum()) if "Mismatch" in result.columns else None
+
+        kpis = [
+            ("Processed", f"{len(result):,}", "Total batch rows", "#6c72ff", "#6c72ff"),
+            ("Positive", f"{int(b_counts.get('Positive', 0)):,}", f"{b_counts.get('Positive', 0) / len(result) * 100:.1f}%", "#4f8cff", "#4f8cff"),
+            ("Negative", f"{int(b_counts.get('Negative', 0)):,}", f"{b_counts.get('Negative', 0) / len(result) * 100:.1f}%", "#f43f7d", "#f43f7d"),
+            ("Avg Predicted Stars", f"{result['Predicted_Rating'].mean():.2f} ★", "Batch average", "#34d399", "#34d399"),
+        ]
+        if mismatches is not None:
+            kpis.append(("Mismatches", f"{mismatches:,}", "≥ 2 stars from given rating", "#f59e0b", "#f59e0b"))
+        render_kpis(kpis)
+
+        if mismatches:
+            st.warning(f"{mismatches} reviews differ from their given rating by 2 or more stars.")
+
+        with st.container(border=True):
+            f1, f2, f3 = st.columns([1.2, 1, 1])
+            sent_filter = f1.multiselect("Filter by sentiment", LABELS, default=LABELS)
+            only_mismatch = False
+            if "Mismatch" in result.columns:
+                only_mismatch = f2.toggle("Only mismatches", value=False)
+
+            filtered = result[result["Predicted_Sentiment"].isin(sent_filter)]
+            if only_mismatch:
+                filtered = filtered[filtered["Mismatch"]]
+
+            f3.download_button(
+                "⬇️ Download results (CSV)",
+                result.to_csv(index=False).encode("utf-8-sig"),
+                "review_analysis_results.csv",
+                "text/csv",
+                use_container_width=True,
+            )
+
+            st.dataframe(filtered, use_container_width=True, hide_index=True, height=380)
+
+# ---------------------------------------------------------------------------
+# Page 4: Model Performance
+# ---------------------------------------------------------------------------
+elif page == "📈 Model Performance":
+    render_page_header(
+        "Model Performance",
+        "Held-out evaluation metrics for RoBERTa-base Multi-Task (Configuration B, averaged over 3 seeds).",
+        badge="Evaluation Summary",
+    )
+
+    render_kpis(
+        [
+            ("Macro-F1", f"{EVAL_METRICS['macro_f1']:.4f}", "3-class sentiment (higher is better)", "#6c72ff", "#6c72ff"),
+            ("Rating MAE", f"{EVAL_METRICS['rating_mae']:.4f}", "Avg star error on 1–5 scale (lower is better)", "#34d399", "#34d399"),
+            ("Neutral F1", f"{EVAL_METRICS['neutral_f1']:.4f}", "Hardest class due to mixed phrasing", "#f59e0b", "#f59e0b"),
+        ]
+    )
+
+    left, right = st.columns([1.15, 0.85])
+    with left:
+        with st.container(border=True):
+            st.subheader("Reported Metric Benchmarks")
+            fig = go.Figure()
+            fig.add_bar(
+                x=["Macro-F1", "Neutral F1"],
+                y=[EVAL_METRICS["macro_f1"], EVAL_METRICS["neutral_f1"]],
+                marker_color=["#6c72ff", "#f59e0b"],
+                text=[f"{EVAL_METRICS['macro_f1']:.4f}", f"{EVAL_METRICS['neutral_f1']:.4f}"],
+                textposition="outside",
+                name="F1 Score (0–1)",
+                hovertemplate="%{x}: %{y:.4f}<extra></extra>",
+            )
+            fig.update_yaxes(range=[0, 1.0], title_text="Score")
+            plot_fig(fig, height=300)
+
+    with right:
+        with st.container(border=True):
+            st.subheader("Rating Error Gauge (MAE)")
+            gauge = go.Figure(
+                go.Indicator(
+                    mode="gauge+number",
+                    value=EVAL_METRICS["rating_mae"],
+                    number=dict(valueformat=".4f", suffix=" ★", font=dict(color="#eef0fb", size=34)),
+                    gauge=dict(
+                        axis=dict(range=[0, 2.0], tickcolor="#939bc2"),
+                        bar=dict(color="#34d399"),
+                        bgcolor="#1e2445",
+                        bordercolor="#2a315a",
+                        steps=[
+                            dict(range=[0, 0.6], color="rgba(52, 211, 153, 0.22)"),
+                            dict(range=[0.6, 1.2], color="rgba(245, 158, 11, 0.18)"),
+                            dict(range=[1.2, 2.0], color="rgba(244, 63, 125, 0.18)"),
+                        ],
+                    ),
+                )
+            )
+            plot_fig(gauge, height=300)
+
+    st.write("")
+    c1, c2 = st.columns(2)
+    with c1:
+        with st.container(border=True):
+            st.subheader("Interpretation Notes")
+            st.markdown(
+                f"- **Macro-F1 ({EVAL_METRICS['macro_f1']:.4f})** weights Negative, Neutral, and Positive equally, so class imbalance does not hide weak minority performance.\n"
+                f"- **Rating MAE ({EVAL_METRICS['rating_mae']:.4f})** means predicted star ratings are off by roughly **half a star** on average across the 1–5 scale.\n"
+                f"- **Neutral F1 ({EVAL_METRICS['neutral_f1']:.4f})** is naturally lower because neutral reviews often blend praise and complaints (e.g., *\"Great camera, average battery\"*)."
+            )
+
+    with c2:
+        with st.container(border=True):
+            st.subheader("Live Session Confidence")
+            if history:
+                hdf = pd.DataFrame(history)
+                fig_h = go.Figure(
+                    go.Histogram(
+                        x=hdf["sent_conf"],
+                        nbinsx=12,
+                        marker_color="#4f8cff",
+                        opacity=0.85,
+                        hovertemplate="Confidence %{x:.0f}%: %{y} reviews<extra></extra>",
+                    )
+                )
+                fig_h.update_xaxes(title_text="Top Sentiment Confidence (%)", range=[0, 100])
+                fig_h.update_yaxes(title_text="Count", dtick=1)
+                plot_fig(fig_h, height=220)
+            else:
+                st.info("Analyze some reviews (or load samples on the Dashboard) to inspect live confidence distribution.")
+
+    with st.expander("Add training curves or a confusion matrix later"):
+        st.write(
+            "Only verified metrics from your script (`Macro-F1`, `Rating MAE`, `Neutral F1`) are plotted above. "
+            "If you save evaluation artifacts (e.g. `confusion_matrix.csv` or `training_log.csv`), "
+            "you can load and plot them right inside this tab."
+        )
+
+# ---------------------------------------------------------------------------
+# Page 5: Model Architecture
+# ---------------------------------------------------------------------------
+else:
+    render_page_header(
+        "Model Architecture",
+        "Dual-head multi-task RoBERTa-base network sharing contextual representations across sentiment and star rating prediction.",
+        badge="AdvancedMultiTask (PyTorch)",
+    )
+
+    render_kpis(
+        [
+            ("Total Parameters", f"{total_params / 1e6:.2f}M", f"{total_params:,} exact", "#6c72ff", "#6c72ff"),
+            ("Hidden Size", f"{cfg.hidden_size}", f"{cfg.num_attention_heads} attention heads", "#4f8cff", "#4f8cff"),
+            ("Transformer Layers", f"{cfg.num_hidden_layers}", "RoBERTa-base encoder", "#34d399", "#34d399"),
+            ("Task Heads", "2", "3-class sentiment + 5-star rating", "#f59e0b", "#f59e0b"),
+        ]
+    )
+
+    st.markdown(
+        f"<div class='arch-wrap'>"
+        f"<div style='font-size:1.05rem;font-weight:700;color:#fff;margin-bottom:16px;text-align:center;'>Forward Pass Blueprint</div>"
+        f"<div class='arch-flow'>"
+        f"<div class='arch-node'><b>Raw Review Text</b><small>String input (single or batch of 16)</small></div>"
+        f"<div class='arch-arrow'>↓</div>"
+        f"<div class='arch-node'><b>RoBERTa Tokenizer</b><small>vocab={cfg.vocab_size:,} • truncation=True • max_length=256</small></div>"
+        f"<div class='arch-arrow'>↓</div>"
+        f"<div class='arch-node backbone'><b>RoBERTa-base Backbone</b><small>{cfg.num_hidden_layers} layers • hidden={cfg.hidden_size} • {cfg.num_attention_heads} heads • {backbone_params:,} params</small></div>"
+        f"<div class='arch-arrow'>↙ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↘</div>"
+        f"<div class='arch-branches'>"
+        f"<div class='arch-branch' style='--bc:#6c72ff'>"
+        f"<span class='pill'>Head A • Sentiment</span>"
+        f"<div class='arch-step'><b>[CLS] Token Pooling</b><small>tokens[:, 0, :] → [B, {cfg.hidden_size}]</small></div>"
+        f"<div class='arch-arrow'>↓</div>"
+        f"<div class='arch-step'><b>Linear Classifier</b><small>Linear({cfg.hidden_size} → 3) • {sent_head_params:,} params</small></div>"
+        f"<div class='arch-arrow'>↓</div>"
+        f"<div class='arch-step'><b>Softmax Output</b><small>Negative / Neutral / Positive</small></div>"
+        f"</div>"
+        f"<div class='arch-branch' style='--bc:#34d399'>"
+        f"<span class='pill'>Head B • Star Rating</span>"
+        f"<div class='arch-step'><b>Masked Mean Pooling</b><small>Σ(tokens × mask) / max(Σmask, 1e-9)</small></div>"
+        f"<div class='arch-arrow'>↓</div>"
+        f"<div class='arch-step'><b>Linear Classifier</b><small>Linear({cfg.hidden_size} → 5) • {rate_head_params:,} params</small></div>"
+        f"<div class='arch-arrow'>↓</div>"
+        f"<div class='arch-step'><b>Softmax Output</b><small>1 ★ / 2 ★ / 3 ★ / 4 ★ / 5 ★</small></div>"
+        f"</div></div></div></div>",
+        unsafe_allow_html=True,
+    )
+
+    col_tbl, col_why = st.columns([1.15, 0.95])
+    with col_tbl:
+        with st.container(border=True):
+            st.subheader("Component & Parameter Breakdown")
+            spec_df = pd.DataFrame(
+                [
+                    ("Backbone", "roberta-base (AutoModel)", f"[B, T] → [B, T, {cfg.hidden_size}]", f"{backbone_params:,}"),
+                    ("Sentiment Head", "nn.Linear(768, 3) on [CLS]", f"[B, {cfg.hidden_size}] → [B, 3]", f"{sent_head_params:,}"),
+                    ("Rating Head", "nn.Linear(768, 5) on mean pool", f"[B, {cfg.hidden_size}] → [B, 5]", f"{rate_head_params:,}"),
+                    ("Checkpoint", "roberta_final_model.pth", "CPU/GPU map_location safe", f"{total_params:,}"),
+                ],
+                columns=["Component", "Layer / Source", "Shape", "Parameters"],
+            )
+            st.dataframe(spec_df, use_container_width=True, hide_index=True)
+
+    with col_why:
+        with st.container(border=True):
+            st.subheader("Why Split Pooling?")
+            st.markdown(
+                "- **`[CLS]` pooling for sentiment**: RoBERTa aggregates sequence-level classification cues into token index `0`, well suited for coarse 3-class polarity.\n"
+                "- **Masked mean pooling for rating**: Averaging over all non-padding tokens captures nuanced intensity cues across the entire review (e.g., mixed praise and drawbacks) to distinguish 3★ vs. 4★ vs. 5★.\n"
+                "- **Shared encoder**: One forward pass produces both predictions simultaneously, keeping inference fast."
+            )
+
+    with st.expander("View PyTorch forward() implementation"):
+        st.code(
+            """class AdvancedMultiTask(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.roberta = AutoModel.from_pretrained("roberta-base")
+        self.sentiment_head = nn.Linear(self.roberta.config.hidden_size, 3)
+        self.rating_head = nn.Linear(self.roberta.config.hidden_size, 5)
+
+    def forward(self, input_ids, attention_mask):
+        tokens = self.roberta(
+            input_ids=input_ids, attention_mask=attention_mask
+        ).last_hidden_state
+        mask = attention_mask.unsqueeze(-1).expand(tokens.size()).float()
+        mean = torch.sum(tokens * mask, 1) / torch.clamp(mask.sum(1), min=1e-9)
+        return self.sentiment_head(tokens[:, 0, :]), self.rating_head(mean)""",
+            language="python",
         )
